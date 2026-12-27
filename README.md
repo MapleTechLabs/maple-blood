@@ -80,7 +80,7 @@ maple.run(telemetry) { =>
 - **Build with `blood build --symbols`.** Without it the profile has addresses instead of names, and Maple gets a warning log.
 - It takes 100 samples per second of CPU time and sends a profile every 60 seconds and at shutdown. Change that with
   `maple_profiling.Config { hz, window_ms }`. An idle window sends nothing.
-- Linux and macOS, on arm64 and x86-64. It needs no privileges: it uses `SIGPROF`, not `perf_event_open`.
+- Linux on arm64 and x86-64, and macOS on Apple silicon. It needs no privileges: it uses `SIGPROF`, not `perf_event_open`.
 - Functions the compiler inlined count towards their caller. There are no source lines, and no heap profiles.
 - It owns `SIGPROF` while it runs, and stays off if something else already does.
 
