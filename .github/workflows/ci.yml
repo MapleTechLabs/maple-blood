@@ -17,14 +17,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        include:
+          - { os: ubuntu-24.04, host: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, host: linux-arm64 }
+          - { os: macos-15, host: macos-arm64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+      # Blood's own setup action has no arm64 Linux.
+      - name: Install the pinned Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOST: ${{ matrix.host }}
+        run: |
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
+          archive="blood-$version-$HOST.tar.gz"
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          gh release download "v$version" --repo anomalyco/blood -p "$archive" -p SHA256SUMS.txt
+          grep " $archive\$" SHA256SUMS.txt | shasum -a 256 -c
+          tar xzf "$archive"
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check --all-errors
       - run: blood lint
       - run: blood test
