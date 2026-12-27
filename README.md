@@ -8,12 +8,24 @@ It is one layer for `std.Log`, so spans and events from any library that uses `s
 
 ## Install
 
-```sh
-blood pkg add github:MapleTechLabs/maple-blood@v0.1.0 --name maple
-```
+Add this to `package.blood` (with a `workspace.blood`, `grants` go there), then run `blood pkg lock`:
 
-`blood pkg add http` prints the `caps` and `grants` its client needs; [`workspace.blood`](workspace.blood) and the example's
-[`package.blood`](examples/checkout/package.blood) show a complete set.
+```blood
+deps: [
+    Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep {
+        name: "maple"
+        source: .Git { url: "https://github.com/MapleTechLabs/maple-blood.git", tag: "v0.1.0", path: "maple" }
+        caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+]
+grants: [
+    Grant { via: ["maple", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["http", "schedule"], caps: [.Clock] }
+    Grant { via: ["http", "tls"], caps: [.Fs] }
+    Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+]
+```
 
 ## Use
 
@@ -47,12 +59,17 @@ The nesting matters. `http.ClientFetch` here belongs to the exporter; give the a
 `maple_profiling` samples the running program and links every sample to the span its task was in, so Maple shows a flame
 graph for the service and for a single span. It is a package of its own because it contains C, which Blood makes you allow.
 
-```sh
-blood pkg add github:MapleTechLabs/maple-blood@v0.1.0 --path profiling --name maple_profiling \
-    --allow-ffi --allow-callback maple_prof_task
+```blood
+Dep {
+    name: "maple_profiling"
+    source: .Git { url: "https://github.com/MapleTechLabs/maple-blood.git", tag: "v0.1.0", path: "profiling" }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    allow_ffi: true
+    allow_callbacks: ["maple_prof_task"]
+}
 ```
 
-Provide `maple_profiling.Sampler` in `main`, then wrap the sink:
+Provide `maple_profiling.Sampler` in `main` (which `needs { std.sys.Threads }`), then wrap the sink:
 
 ```blood
 maple.run(telemetry) { =>
