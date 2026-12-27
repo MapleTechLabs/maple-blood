@@ -1,0 +1,129 @@
+/// The handle an app holds: settings plus the bounded queue between app code and the exporter.
+namespace maple
+
+priv struct LogRecord {
+    time_ns: u64,
+    level: std.log.Level,
+    target: str,
+    body: str,
+    attributes: Vec<otel.Attribute>,
+    context: Option<std.log.SpanContext>,
+}
+
+priv enum Item { Span(otel.SpanData), Log(LogRecord), Profile(LinkedProfile) }
+
+/// What happened to the telemetry so far. `dropped` never left the queue, `failed` was refused.
+@derive(Eq, Show)
+pub struct Stats {
+    pub sent: u64 = 0,
+    pub dropped: u64 = 0,
+    pub failed: u64 = 0,
+    pub last_error: Option<str> = .None,
+}
+
+priv struct State { stats: Stats, stop_at_ns: Option<u64>, spans: SpanLog }
+
+/// Made by [[open]]; give it to [[run]] and [[Sink]], and close it last.
+pub struct Telemetry {
+    priv settings: Settings,
+    priv seed: u64,
+    priv queue: std.sync.Channel<Item>,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    /// On while a sampler wants to know which span each task runs.
+    priv linking: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Reads the environment and prepares the queue. Nothing is sent until [[run]].
+pub fn open(config: Config = Config {}) -> Telemetry needs { std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let clock_seed: u64 = std.rand.splitmix_mix(std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now())
+    let (hi, lo): (u64, u64) = try {
+        let raw: Vec<u8> = std.sys.Random.bytes(16)?
+        (std.bytes.load_u64_le(raw.view_of(), 0), std.bytes.load_u64_le(raw.view_of(), 8))
+    } catch {
+        std.os.Errno { .. } => (clock_seed, std.rand.splitmix_mix(clock_seed)),
+    }
+    let instance: str = std.Uuid.v7_from(std.sys.Clock.wall().ns.to_u64() / 1_000_000 % (1u64 << 48), hi % (1u64 << 12), lo % (1u64 << 62)).text()
+    Telemetry {
+        settings: resolve(config, instance),
+        seed: hi ^ lo,
+        queue: std.sync.Channel.new<Item>(std.num.max<u64>(config.max_queue, 1)),
+        state: std.sync.Shared.new_mutex<State>(State {
+            stats: Stats {}, stop_at_ns: .None, spans: SpanLog { events: [], open: [], full: false },
+        }),
+        linking: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+/// Releases the queue. Call it after [[run]] returned: what is still queued is lost.
+pub fn Telemetry.close(move t: Telemetry) {
+    let Telemetry { queue, state, linking, .. } = move t
+    std.sync.Channel.release<Item>(move queue)
+    std.sync.Shared.release_mutex<State>(move state)
+    std.sync.Shared.release_atomic<bool>(move linking)
+}
+
+pub fn Telemetry.stats(t: Telemetry) -> Stats {
+    std.sync.Shared.with_mutex<State, Stats>(t.state, |mut s: State| -> Stats { s.stats.clone() })
+}
+
+/// Whether anything is sent. False for the public ingest without an ingest key.
+pub fn Telemetry.exports(t: Telemetry) -> bool { t.settings.exports }
+
+/// Client settings for `http.ClientFetch`: plain HTTP and private addresses only for an
+/// `http://` endpoint. They apply to the whole layer, so give the app its own client.
+pub fn Telemetry.fetch_config(t: Telemetry) -> http.ClientFetchConfig {
+    let plain: bool = t.settings.endpoint.starts_with("http://")
+    http.ClientFetchConfig { allow_http: plain, allow_private_ips: plain }
+}
+
+/// Never blocks the app: a full queue drops the newest item and counts it.
+priv fn enqueue(t: Telemetry, move item: Item) {
+    if !t.settings.exports { return }
+    match t.queue.try_send(move item) {
+        .Ok(_) => (),
+        .Err(_) => std.sync.Shared.with_mutex<State, ()>(t.state, |mut s: State| -> () { s.stats.dropped += 1 }),
+    }
+}
+
+priv fn count_sent(t: Telemetry, n: u64) {
+    std.sync.Shared.with_mutex<State, ()>(t.state, |mut s: State| -> () { s.stats.sent += n })
+}
+
+priv fn count_failed(t: Telemetry, n: u64, why: str) {
+    std.sync.Shared.with_mutex<State, ()>(t.state, |mut s: State| -> () {
+        s.stats.failed += n
+        s.stats.last_error = .Some(why.clone())
+    })
+}
+
+/// Closes the queue and starts the shutdown clock.
+priv fn stop(t: Telemetry) needs { std.sys.Clock } {
+    let at: u64 = std.sys.Clock.now().saturating_add(t.settings.shutdown_ns)
+    std.sync.Shared.with_mutex<State, ()>(t.state, |mut s: State| -> () {
+        if s.stop_at_ns is .None { s.stop_at_ns = .Some(at) }
+    })
+    if !t.queue.is_closed() { t.queue.close() }
+}
+
+priv fn stop_at(t: Telemetry) -> Option<u64> {
+    std.sync.Shared.with_mutex<State, Option<u64>>(t.state, |mut s: State| -> Option<u64> { s.stop_at_ns })
+}
+
+/// A log record of the SDK's own, for problems the app cannot see otherwise.
+priv fn own_warning(message: str) -> LogRecord needs { std.sys.Clock } {
+    LogRecord {
+        time_ns: wall_ns(), level: .Warn, target: "maple", body: message.clone(), attributes: [], context: .None,
+    }
+}
+
+/// Sends a warning about the SDK or a sampler to Maple, next to the app's own logs.
+pub fn Telemetry.warn(t: Telemetry, message: str) needs { std.sys.Clock } { enqueue(t, .Log(own_warning(message))) }
+
+/// Notes a span opening or closing, while a sampler asks for it.
+priv fn note_span(t: Telemetry, event: SpanEvent) {
+    std.sync.Shared.with_mutex<State, ()>(t.state, |mut s: State| -> () { span_log_record(mut s.spans, event) })
+}
+
+priv fn links_spans(t: Telemetry) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(t.linking, |on: std.sync.Atomic<bool>| -> bool { on.load(.Acquire) })
+}

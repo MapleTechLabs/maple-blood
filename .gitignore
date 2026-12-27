@@ -1,0 +1,6 @@
+.blood/
+.blood-*/
+*.dSYM/
+.env*
+.DS_Store
+/checkout

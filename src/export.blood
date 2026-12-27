@@ -1,0 +1,222 @@
+/// The export worker: batches the queue, posts it, retries, and stops on time.
+namespace maple
+
+priv const REQUEST_MS: u64 = 10_000
+priv const EXPORT_NS: u64 = 30_000_000_000
+priv const FIRST_WAIT_MS: u64 = 200
+priv const MAX_WAIT_MS: u64 = 5_000
+priv const SLICE_MS: i64 = 50
+priv const MAX_SPLITS: u64 = 16
+
+priv enum Answer {
+    Accepted { rejected: u64 },
+    TooLarge,
+    Refused { why: str },
+    Retry { why: str, after_ms: Option<u64> },
+}
+
+priv fn retryable(kind: http.RequestError) -> bool {
+    match kind {
+        .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => true,
+        _ => false,
+    }
+}
+
+/// `partial_success.rejected_*` is field 1 of field 1 for every signal, so one decoder reads them all.
+priv fn rejected_count(body: [u8]) -> u64 {
+    if body.len() == 0 { return 0 }
+    try {
+        match otel.decode_export_trace_response(body)?.partial_success {
+            .Some(p) => std.num.max<i64>(p.rejected_spans, 0).to_u64(),
+            .None => 0,
+        }
+    } catch { _ => 0 }
+}
+
+priv fn post_once(t: Telemetry, path: str, zipped: [u8], timeout_ms: u64) -> Answer needs { http.Client } {
+    let body: Vec<u8> = Vec.with_capacity_u8(zipped.len())
+    body.push_bytes(zipped)
+    let req: http.ClientRequest = http.ClientRequest.post("${t.settings.endpoint}$path")
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(65_536)
+        .with_bytes_body(move body)
+    try {
+        for (name, value) in t.settings.headers { req.headers.set(name, value)? }
+        req.headers.set("Content-Type", "application/x-protobuf")?
+        req.headers.set("Content-Encoding", "gzip")?
+    } catch { _ => return .Refused { why: "invalid export header" } }
+    let sent: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+    match move sent {
+        .Ok(res) => {
+            if res.is_ok() { return .Accepted { rejected: rejected_count(res.body.view_of()) } }
+            if res.status == 413 { return .TooLarge }
+            let why: str = "HTTP ${res.status}"
+            if res.status == 408 || res.status == 429 || res.status >= 500 {
+                let after: Option<u64> = match res.headers.get("Retry-After") {
+                    .Some(raw) => match http.parse_retry_after_secs(raw) {
+                        .Some(secs) => .Some(secs.saturating_mul(1_000)),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                .Retry { why, after_ms: after }
+            } else {
+                .Refused { why }
+            }
+        },
+        // The error text can quote the URL, so only its kind is kept.
+        .Err(e) => match e {
+            .Request { kind, .. } => if retryable(kind) {
+                .Retry { why: error_kind("$kind"), after_ms: .None }
+            } else {
+                .Refused { why: error_kind("$kind") }
+            },
+            .Response { status, .. } => .Refused { why: "HTTP $status, unreadable response" },
+        },
+    }
+}
+
+/// Earliest of this export's own limit and the shutdown limit, which may appear at any moment.
+priv fn limit_ns(t: Telemetry, own: u64) -> u64 {
+    match stop_at(t) { .Some(stop) => std.num.min<u64>(own, stop), .None => own }
+}
+
+/// Posts until accepted, refused or out of time. Waits are jittered so replicas do not retry in step.
+priv fn post(t: Telemetry, path: str, payload: [u8]) -> Answer needs { http.Client, std.sys.Clock } {
+    let zipped: Vec<u8> = std.compress.gzip.compress(payload)
+    let own: u64 = std.sys.Clock.now().saturating_add(EXPORT_NS)
+    let wait_ms: u64 = FIRST_WAIT_MS
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        let limit: u64 = limit_ns(t, own)
+        if now >= limit { return .Refused { why: "out of time" } }
+        let left_ms: u64 = std.num.max<u64>((limit - now) / 1_000_000, 1)
+        let (why, after_ms): (str, Option<u64>) = match post_once(t, path, zipped.view_of(), std.num.min<u64>(REQUEST_MS, left_ms)) {
+            .Retry { why, after_ms } => (why, after_ms),
+            done => return done,
+        }
+        let jitter: u64 = std.rand.splitmix_mix(t.seed ^ now) % (wait_ms / 2 + 1)
+        let pause: u64 = after_ms ?? (wait_ms / 2 + jitter)
+        wait_ms = std.num.min<u64>(wait_ms * 2, MAX_WAIT_MS)
+        let until: u64 = std.sys.Clock.now().saturating_add(pause.saturating_mul(1_000_000))
+        // `Clock.sleep` ignores cancellation, so sleep in slices and look at the limit each time.
+        while std.sys.Clock.now() < until {
+            if until >= limit_ns(t, own) { return .Refused { why } }
+            std.sys.Clock.sleep(std.time.millis(SLICE_MS))
+        }
+    }
+}
+
+/// Whether the batch must be halved and sent again; `splits` bounds the total number of posts.
+priv fn settle(t: Telemetry, move answer: Answer, n: u64, mut splits: u64) -> bool {
+    match move answer {
+        .Accepted { rejected } => {
+            let bad: u64 = std.num.min<u64>(rejected, n)
+            count_sent(t, n - bad)
+            if bad > 0 { count_failed(t, bad, "partial success") }
+            false
+        },
+        .TooLarge => {
+            if n > 1 && splits > 0 { splits -= 1; return true }
+            count_failed(t, n, "HTTP 413")
+            false
+        },
+        .Refused { why } | .Retry { why, .. } => { count_failed(t, n, why); false },
+    }
+}
+
+priv fn send_spans(t: Telemetry, spans: [otel.SpanData], mut splits: u64) needs { http.Client, std.sys.Clock } {
+    let n: u64 = spans.len()
+    if n == 0 { return }
+    let payload: Vec<u8> = otel.encode_spans_proto(t.settings.resource, spans)
+    if settle(t, post(t, "/v1/traces", payload.view_of()), n, mut splits) {
+        send_spans(t, spans[0..n / 2], mut splits)
+        send_spans(t, spans[n / 2..n], mut splits)
+    }
+}
+
+priv fn send_logs(t: Telemetry, logs: [LogRecord], mut splits: u64) needs { http.Client, std.sys.Clock } {
+    let n: u64 = logs.len()
+    if n == 0 { return }
+    let payload: Vec<u8> = encode_logs(t.settings.resource, logs)
+    if settle(t, post(t, "/v1/logs", payload.view_of()), n, mut splits) {
+        send_logs(t, logs[0..n / 2], mut splits)
+        send_logs(t, logs[n / 2..n], mut splits)
+    }
+}
+
+priv fn send(t: Telemetry, move batch: Vec<Item>) needs { http.Client, std.sys.Clock } {
+    let spans: Vec<otel.SpanData> = []
+    let logs: Vec<LogRecord> = []
+    let profiles: Vec<LinkedProfile> = []
+    for item in move batch {
+        match move item { .Span(s) => spans.push(move s), .Log(l) => logs.push(move l), .Profile(p) => profiles.push(move p) }
+    }
+    let splits: u64 = MAX_SPLITS
+    send_spans(t, spans.view_of(), mut splits)
+    splits = MAX_SPLITS
+    send_logs(t, logs.view_of(), mut splits)
+    for p in profiles.view_of() {
+        let payload: Vec<u8> = encode_profile(t.settings.resource, p)
+        let whole: u64 = 0
+        let _ = settle(t, post(t, "/v1development/profiles", payload.view_of()), 1, mut whole)
+    }
+}
+
+/// Collects one batch: waits for a first item, then until the batch is full or `flush_ms` passed.
+priv fn next_batch(t: Telemetry) -> Vec<Item> needs { std.sys.Clock } {
+    let batch: Vec<Item> = []
+    let first: Item = try { t.queue.recv()? } catch { std.sync.ChannelClosed {} => return batch }
+    batch.push(move first)
+    let until: u64 = std.sys.Clock.now().saturating_add(t.settings.flush_ns)
+    while batch.len() < t.settings.batch_size {
+        let now: u64 = std.sys.Clock.now()
+        let wait: u64 = if t.queue.is_closed() { 0 } else { until.saturating_sub(now) }
+        if wait == 0 {
+            match t.queue.try_recv() { .Ok(item) => batch.push(move item), .Err(_) => break }
+        } else {
+            match t.queue.recv_timeout(wait) { .Ok(item) => batch.push(move item), .Err(_) => () }
+        }
+    }
+    batch
+}
+
+priv fn drain(t: Telemetry) needs { http.Client, std.sys.Clock } {
+    // The exporter's own client may log; without this it would trace itself forever.
+    provide { std.Log.Null } {
+        loop {
+            let batch: Vec<Item> = next_batch(t)
+            if batch.len() == 0 { break }
+            send(t, move batch)
+        }
+    }
+}
+
+/// On a single thread `fork` runs inline, before `body`: leave, and let [[run]] drain at the end.
+priv fn worker(t: Telemetry, owner: u64) needs { http.Client, std.sys.Clock } {
+    if std.perf.thread_id() == owner && !t.queue.is_closed() { return }
+    drain(t)
+}
+
+/// Runs `body` next to the export worker, then flushes for at most `shutdown_ms`. `body` provides
+/// [[Sink]] itself, because a Blood function cannot provide layers to a callback. A body that can fail
+/// returns a `Result` (`{ => try app() }`): 0.0.25 cannot forward `fails` through a `scope`.
+// `@inline` is required: without it `body` counts as a parallel closure and may not provide layers.
+@inline
+pub fn run<R: ?Discard>(
+    t: Telemetry,
+    body: () -> R from { body },
+) -> R needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let owner: u64 = std.perf.thread_id()
+    scope {
+        let exporting = fork { worker(t, owner) }
+        defer {
+            stop(t)
+            let _ = std.tasks.Task.join(move exporting)
+            drain(t)
+        }
+        body()
+    }
+}

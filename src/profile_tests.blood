@@ -1,0 +1,50 @@
+namespace maple
+
+priv fn frame_named(name: str) -> Frame { Frame { name: name.clone(), file: "app", address: 16 } }
+
+priv fn sample_at(at_ns: u64, task: u64, stack: Vec<u32>) -> ProfileSample { ProfileSample { at_ns, task, stack: stack.clone() } }
+
+priv fn profile_of(start_ns: u64, move samples: Vec<ProfileSample>) -> Profile {
+    Profile {
+        start_ns, start_unix_ns: 1_000_000, duration_ns: 1_000, period_ns: 10, sample_ns: 11,
+        frames: [frame_named("app.leaf"), frame_named("app.main")], samples,
+    }
+}
+
+priv fn context_of(id: u8) -> std.log.SpanContext {
+    let ids: otel.IdGenerator = otel.IdGenerator.seeded(id.to_u64())
+    std.log.SpanContext { trace_id: ids.next_trace_id(), span_id: ids.next_span_id(), flags: 1u8 }
+}
+
+priv fn edge(at_ns: u64, task: u64, opened: bool, id: u8) -> SpanEvent {
+    SpanEvent { at_ns, task, opened, context: context_of(id) }
+}
+
+test "samples link to the innermost span of their own task, also across windows" {
+    let log = SpanLog { events: [], open: [], full: false }
+    for e in [edge(10, 1, true, 1u8), edge(20, 1, true, 2u8), edge(30, 1, false, 2u8), edge(1_500, 1, false, 1u8)] {
+        span_log_record(mut log, e)
+    }
+    let first = link_samples(mut log, profile_of(0, [
+        sample_at(5, 1, [0u32, 1u32]), sample_at(15, 1, [0u32, 1u32]), sample_at(25, 1, [0u32, 1u32]),
+        sample_at(26, 1, [0u32, 1u32]), sample_at(27, 2, [0u32, 1u32]), sample_at(40, 1, [0u32, 1u32]),
+    ]), (1, 2))
+    assert first.links.len() == 2
+    assert first.groups.len() == 3
+    // No span: before the first one, and the other task.
+    assert first.groups[0].link == 0 && first.groups[0].at_unix_ns == [1_000_005, 1_000_027]
+    assert first.groups[1].link == 1 && first.groups[1].at_unix_ns == [1_000_015, 1_000_040]
+    assert first.groups[2].link == 2 && first.groups[2].at_unix_ns == [1_000_025, 1_000_026]
+    // The outer span is still open when the next window starts, and ends inside it.
+    let second = link_samples(mut log, profile_of(1_000, [sample_at(1_400, 1, [0u32]), sample_at(1_600, 1, [0u32])]), (1, 2))
+    assert second.groups.len() == 2 && second.groups[0].link == 1 && second.groups[1].link == 0
+    assert log.open.len() == 0 && log.events.len() == 0
+}
+
+test "a full span log starts over instead of keeping spans open forever" {
+    let log = SpanLog { events: [], open: [], full: false }
+    for k in 0..MAX_SPAN_EVENTS + 1 { span_log_record(mut log, edge(k, 1, true, 1u8)) }
+    assert log.full && log.events.len() == MAX_SPAN_EVENTS
+    let _ = link_samples(mut log, profile_of(0, [sample_at(1, 1, [0u32])]), (1, 2))
+    assert !log.full && log.open.len() == 0 && log.events.len() == 0
+}

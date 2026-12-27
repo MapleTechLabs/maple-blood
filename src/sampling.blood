@@ -1,0 +1,40 @@
+/// Head sampling that agrees with Maple's other SDKs.
+namespace maple
+
+priv const RANDOM_MASK: u64 = 0x00ff_ffff_ffff_ffffu64
+priv const TWO_POW_56: f64 = 72_057_594_037_927_936.0
+/// `otel.SampleRule` keeps low trace ids; W3C `ot=th` keeps high ones. Maple follows W3C and reads
+/// a span's weight from that threshold, so the decision is made here instead.
+@derive(Copy, Eq, Show)
+priv struct Sampling {
+    /// Trace ids whose low 56 bits are at or above this are kept.
+    reject_below: u64,
+    keeps_none: bool,
+}
+
+priv fn sampling_at(rate: f64) -> Sampling {
+    if !(rate > 0.0) { return Sampling { reject_below: 0, keeps_none: true } }
+    if rate >= 1.0 { return Sampling { reject_below: 0, keeps_none: false } }
+    // The largest double below 2^56, as in `rejectionThreshold` of `packages/sdk-core`.
+    let raw: u64 = ((1.0 - rate) * TWO_POW_56).to_u64()
+    Sampling { reject_below: std.num.min<u64>(raw, RANDOM_MASK - 7), keeps_none: false }
+}
+
+priv fn sampling_keeps(s: Sampling, id: std.log.TraceId) -> bool {
+    !s.keeps_none && (id.lo() & RANDOM_MASK) >= s.reject_below
+}
+
+/// The `tracestate` value of a kept trace, such as `th:e6666666666668`; empty when all are kept.
+priv fn sampling_trace_state(s: Sampling) -> str {
+    if s.reject_below == 0 { return "" }
+    let digits: str = ""
+    let left: u64 = s.reject_below
+    let shift: u64 = 52
+    while left != 0 {
+        digits.push_byte(std.enc.hex_digit_lower((left >> shift) & 15) & 127)
+        left = left & ((1u64 << shift) - 1)
+        if shift == 0 { break }
+        shift -= 4
+    }
+    "th:$digits"
+}

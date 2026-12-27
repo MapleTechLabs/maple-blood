@@ -1,0 +1,73 @@
+/// OTLP protobuf for logs. `otel` 0.0.25 encodes traces only.
+namespace maple
+
+priv fn write_value(mut w: proto.Writer, value: otel.AttrValue) {
+    match value {
+        .Str(v) => w.present_string(1, v),
+        .Bool(v) => w.present_bool(2, v),
+        .Int(v) => w.present_int64(3, v),
+        .Float(v) => w.present_double(4, v),
+        .Bytes(v) => w.present_bytes(7, v.view_of()),
+        // Arrays only come from `Config.attributes`; their text is enough on a log's resource.
+        _ => w.present_string(1, "$value"),
+    }
+}
+
+priv fn write_attributes(mut w: proto.Writer, field: proto.FieldNumber, attributes: [otel.Attribute]) {
+    for a in attributes {
+        let pair: u64 = w.begin_message(field)
+        w.string(1, a.key)
+        let value: u64 = w.begin_message(2)
+        write_value(mut w, a.value)
+        w.end_message(2, value)
+        w.end_message(field, pair)
+    }
+}
+
+priv fn severity_text(level: std.log.Level) -> str {
+    match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }
+}
+
+priv fn write_log(mut w: proto.Writer, r: LogRecord) {
+    w.fixed64(1, r.time_ns)
+    w.enum_i32(2, r.level.severity().to_i32())
+    w.string(3, severity_text(r.level))
+    let body: u64 = w.begin_message(5)
+    w.present_string(1, r.body)
+    w.end_message(5, body)
+    write_attributes(mut w, 6, r.attributes.view_of())
+    if r.context is .Some(c) {
+        w.fixed32(8, c.flags.to_u32())
+        let trace: [u8; 16] = c.trace_id.to_bytes()
+        w.bytes(9, trace[0..16])
+        let span: [u8; 8] = c.span_id.to_bytes()
+        w.bytes(10, span[0..8])
+    }
+    w.fixed64(11, r.time_ns)
+}
+
+/// An `ExportLogsServiceRequest`; neighbours with the same target share a scope.
+priv fn encode_logs(resource: otel.Resource, logs: [LogRecord]) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    let all: u64 = w.begin_message(1)
+    let res: u64 = w.begin_message(1)
+    write_attributes(mut w, 1, resource.attributes.view_of())
+    w.end_message(1, res)
+    let i: u64 = 0
+    while i < logs.len() {
+        let scoped: u64 = w.begin_message(2)
+        let scope: u64 = w.begin_message(1)
+        w.string(1, logs[i].target)
+        w.end_message(1, scope)
+        let first: u64 = i
+        while i < logs.len() && logs[i].target == logs[first].target {
+            let record: u64 = w.begin_message(2)
+            write_log(mut w, logs[i])
+            w.end_message(2, record)
+            i += 1
+        }
+        w.end_message(2, scoped)
+    }
+    w.end_message(1, all)
+    w.finish()
+}

@@ -1,0 +1,240 @@
+/// Tests read the queue directly, or run the real worker against `http.Client.Stub`.
+namespace maple
+
+@derive(Copy, Eq, Show)
+priv enum Db { NotFound, Bad { code: u64 } }
+
+priv fn load(id: u64) -> u64 fails { Db } { if id > 1 { fail Db.Bad { code: id } } else { id } }
+
+priv fn test_open(rate: f64 = 1.0) -> Telemetry {
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        open(Config {
+            service_name: "shop", endpoint: "http://127.0.0.1:4318", sample_rate: .Some(rate),
+            flush_ms: 20, shutdown_ms: 400,
+        })
+    }
+}
+
+priv fn next_span(t: Telemetry) -> otel.SpanData needs { std.test.Asserts } {
+    loop {
+        match t.queue.try_recv() {
+            .Ok(.Span(s)) => return s,
+            .Ok(_) => (),
+            .Err(_) => std.r#test.fail_msg("no span was queued"),
+        }
+    }
+}
+
+priv fn text_of(attributes: [otel.Attribute], key: str) -> str {
+    for a in attributes { if a.key == key { if a.value is .Str(v) { return v.clone() } } }
+    ""
+}
+
+priv fn resolved(vars: [(str, str)], config: Config = Config {}) -> Settings fails { std.Malformed } {
+    let map = std.sys.EnvMap.from_in(.Exact, vars)?
+    provide { std.sys.Env.Fixed(move map) } { resolve(config, "id") }
+}
+
+priv fn header_of(s: Settings, name: str) -> str {
+    for (k, v) in s.headers { if std.text.eq_ignore_ascii_case(k, name) { return v.clone() } }
+    ""
+}
+
+test "thresholds equal rejectionThreshold of packages/sdk-core" {
+    assert sampling_trace_state(sampling_at(0.5)) == "th:8"
+    assert sampling_trace_state(sampling_at(0.25)) == "th:c"
+    assert sampling_trace_state(sampling_at(0.1)) == "th:e6666666666668"
+    assert sampling_trace_state(sampling_at(0.01)) == "th:fd70a3d70a3d7"
+    assert sampling_trace_state(sampling_at(0.001)) == "th:ffbe76c8b43958"
+    assert sampling_trace_state(sampling_at(0.999)) == "th:004189374bc6a8"
+    assert sampling_trace_state(sampling_at(1.0)) == ""
+}
+
+test "sampling keeps high trace ids, as W3C and the other Maple SDKs do" {
+    let low = std.log.TraceId.from_u64s(1, 1).get()?
+    let high = std.log.TraceId.from_u64s(1, 0x00ff_ffff_ffff_ffff).get()?
+    let half = sampling_at(0.5)
+    assert !sampling_keeps(half, low) && sampling_keeps(half, high)
+    assert !sampling_keeps(sampling_at(0.0), high)
+    assert sampling_keeps(sampling_at(1.0), low)
+}
+
+test "another backend's headers never reach Maple" {
+    let secret = ("OTEL_EXPORTER_OTLP_HEADERS", "x-other-key=secret,authorization=Bearer%20other")
+    let own = resolved([secret.clone(), ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"), ("MAPLE_ENDPOINT", "http://m:1/")])?
+    assert own.endpoint == "http://m:1" && header_of(own, "x-other-key") == ""
+    let public = resolved([secret.clone(), ("MAPLE_INGEST_KEY", "k")])?
+    assert public.endpoint == "https://ingest.maple.dev" && header_of(public, "x-other-key") == ""
+    assert header_of(public, "authorization") == "Bearer k"
+    let otlp = resolved([secret.clone(), ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318")])?
+    assert header_of(otlp, "x-other-key") == "secret" && header_of(otlp, "authorization") == "Bearer other"
+}
+
+test "the public ingest without a key sends nothing, any other endpoint does" {
+    assert !resolved([])?.exports
+    assert resolved([("MAPLE_INGEST_KEY", "k")])?.exports
+    assert resolved([("MAPLE_ENDPOINT", "http://127.0.0.1:4318")])?.exports
+    assert resolved([("MAPLE_REGION", "eu"), ("MAPLE_INGEST_KEY", "k")])?.endpoint == "https://ingest.eu.maple.dev"
+}
+
+test "resource precedence: Config, then OTEL_RESOURCE_ATTRIBUTES, then platform values" {
+    let vars = [
+        ("OTEL_SERVICE_NAME", "from-env"), ("COMMIT_SHA", "abc"), ("MAPLE_ENVIRONMENT", "staging"),
+        ("OTEL_RESOURCE_ATTRIBUTES", "k8s.pod.uid=p1,service.version=2"),
+    ]
+    let a = resolved(vars)?.resource.attributes
+    assert text_of(a.view_of(), "service.name") == "from-env" && text_of(a.view_of(), "service.version") == "2"
+    assert text_of(a.view_of(), "k8s.pod.uid") == "p1" && text_of(a.view_of(), "vcs.ref.head.revision") == "abc"
+    assert text_of(a.view_of(), "deployment.environment") == "staging"
+    assert text_of(a.view_of(), "deployment.environment.name") == "staging"
+    let b = resolved(vars, Config { service_name: "code" })?.resource.attributes
+    assert text_of(b.view_of(), "service.name") == "code"
+}
+
+test "a failing span records the error, and children keep trace and parent" {
+    let t = test_open()
+    defer t.close()
+    provide { std.Log.Null, std.sys.Clock.Live } {
+        provide { Sink(t) } {
+            let out: Result<u64, Db> = span("outer") { =>
+                Spans.annotate([.Str("cart.id", "c1")])
+                span("inner") { => try load(7) }
+            }
+            assert out is .Err(.Bad { .. })
+        }
+    }
+    let inner = next_span(t)
+    let outer = next_span(t)
+    assert inner.name == "inner" && outer.name == "outer"
+    assert inner.parent_span_id == .Some(outer.context.span.span_id)
+    assert inner.context.span.trace_id == outer.context.span.trace_id
+    assert inner.status.code is .Error && inner.status.message == "Db.Bad { code: 7 }"
+    assert text_of(inner.events[0].attributes.view_of(), "exception.type") == "Db.Bad"
+    assert text_of(outer.attributes.view_of(), "cart.id") == "c1"
+}
+
+test "plain std.Log spans and events are exported, joined to the open span" {
+    let t = test_open()
+    defer t.close()
+    provide { std.Log.Null, std.sys.Clock.Live } {
+        provide { Sink(t) } {
+            std.Log.with_span<()>("work", [.Str("otel.kind", "client")], { => std.Log.info("hi", [.Int("n", 3)]) })
+        }
+    }
+    let first = t.queue.try_recv()
+    assert first is .Ok(.Log(_))
+    let .Ok(.Log(record)) = move first else { return }
+    let s = next_span(t)
+    assert record.body == "hi" && record.context == .Some(s.context.span)
+    assert s.kind is .Client && s.attributes.len() == 0
+}
+
+test "a dropped trace queues no span, and its children stay dropped" {
+    let t = test_open(0.0)
+    defer t.close()
+    provide { std.Log.Null, std.sys.Clock.Live } {
+        provide { Sink(t) } {
+            let _ = span("outer") { => span("inner") { => try load(9) } }
+        }
+    }
+    assert t.queue.len() == 0
+}
+
+priv layer Shop: http.App needs { std.Log, Spans } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/orders/{id}", 0u32)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        http.Response.text(500, move "boom")
+    }
+}
+
+test "a server span joins the caller's trace, keeps its weight and is named by route" {
+    let t = test_open(0.0)
+    defer t.close()
+    let headers = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntracestate: ot=th:8\r\n"
+    provide { std.Log.Null, std.sys.Clock.Live } {
+        provide { Sink(t) } {
+            provide { Shop, TracedApp } { assert http.call(.Get, "/orders/42?token=x", headers).status == 500 }
+        }
+    }
+    let s = next_span(t)
+    assert s.name == "GET /orders/{id}" && s.kind is .Server && s.status.code is .Error
+    assert s.context.span.trace_id.to_hex() == "4bf92f3577b34da6a3ce929d0e0e4736" && s.parent_is_remote
+    assert s.context.trace_state.to_header() == "ot=th:8"
+    assert text_of(s.attributes.view_of(), "url.path") == "/orders/42"
+}
+
+test "client requests carry the trace and their span drops the query string" {
+    let t = test_open()
+    defer t.close()
+    let stub = http.ClientStubConfig.empty().with_default_reply(stub_reply(200, "ok"))
+    provide { std.Log.Null, std.sys.Clock.Live } {
+        provide { http.Client.Stub(move stub) } {
+            provide { Sink(t) } {
+                provide { TracedClient } { let _ = http.Client.get("https://api.test/v1?key=secret")? }
+            }
+            let sent = http.ClientStubCtrl.requests()
+            let s = next_span(t)
+            assert sent[0].headers.get("traceparent") == .Some(s.context.span.to_traceparent())
+            assert text_of(s.attributes.view_of(), "url.full") == "https://api.test/v1"
+        }
+    }
+}
+
+priv fn stub_reply(status: u16, body: str) -> http.StubReply { .Ok { status, body: std.bytes.of_str(body) } }
+
+priv fn run_against(status: u16, spans: u64) -> (Stats, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let t = test_open()
+    defer t.close()
+    let stub = http.ClientStubConfig.empty().with_default_reply(stub_reply(status, ""))
+    provide { std.Log.Null } {
+        provide { http.Client.Stub(move stub) } {
+            run<()>(t) { =>
+                provide { Sink(t) } { for _ in 0..spans { std.Log.span("s").end() } }
+            }
+            (t.stats(), http.ClientStubCtrl.request_count())
+        }
+    }
+}
+
+test "everything queued is sent before run returns" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (stats, _) = run_against(200, 300)
+        assert stats == Stats { sent: 300 }
+    }
+}
+
+test "413 halves the batch, 401 is not retried, 503 stops at the shutdown limit" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    let (large, posts) = run_against(413, 4)
+    assert large.failed == 4 && posts >= 4 && posts <= 7
+    let (denied, tries) = run_against(401, 1)
+    assert denied.failed == 1 && tries == 1 && denied.last_error == .Some("HTTP 401")
+    let began = std.perf.now_ns()
+    let (down, _) = run_against(503, 1)
+    assert down.failed == 1 && std.perf.now_ns() - began < 2_000_000_000
+    }
+}
+
+test "a forked task starts its own trace unless it is given the parent" {
+    let t = test_open()
+    defer t.close()
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Sink(t) } {
+            let s = std.Log.span("request")
+            let parent = Spans.current()
+            scope {
+                let alone = fork { std.Log.span("alone").end() }
+                std.tasks.Task.join_ok(move alone)
+                let joined = fork { std.Log.span_at(.Info, "", parent, "joined").end() }
+                std.tasks.Task.join_ok(move joined)
+            }
+            s.end()
+        }
+    }
+    let alone = next_span(t)
+    let joined = next_span(t)
+    let request = next_span(t)
+    assert alone.parent_span_id is .None && alone.context.span.trace_id != request.context.span.trace_id
+    assert joined.parent_span_id == .Some(request.context.span.span_id)
+}

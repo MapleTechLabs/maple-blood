@@ -1,0 +1,292 @@
+/// The layer that turns `std.Log` spans and events into OTLP items.
+namespace maple
+
+/// What `std.Log` cannot say about the running job's innermost span.
+/// `std.Log` itself takes these reserved fields: `otel.kind`, `otel.status_message`, `otel.tracestate`.
+pub shareable service Spans default maple.Spans.Null {
+    /// The span new work should name as its parent, also across `fork`.
+    fn current() -> Option<std.log.SpanContext>;
+    /// The current trace's `tracestate`; empty when there is none.
+    fn trace_state() -> str;
+    /// Adds attributes to the current span while it is open.
+    fn annotate(fields: [std.log.Field]);
+    /// Marks the current span failed and adds an `exception` event.
+    fn record_error(kind: str, message: str);
+}
+
+pub layer maple.Spans.Null: Spans {
+    fn current() -> Option<std.log.SpanContext> { .None }
+    fn trace_state() -> str { "" }
+    fn annotate(_fields: [std.log.Field]) {}
+    fn record_error(_kind: str, _message: str) {}
+}
+
+priv const MAX_OPEN_SPANS: u64 = 4096
+priv const MAX_ATTRIBUTES: u32 = 128
+priv const MAX_TEXT: u32 = 8192
+priv const MAX_EVENTS: u64 = 128
+
+/// The wrapped `std.Log`'s own span, closed together with ours.
+@derive(Copy)
+priv struct Inner { context: std.log.SpanContext, parent: Option<std.log.SpanId>, start_ns: u64 }
+
+priv struct OpenSpan {
+    job: u64,
+    data: otel.SpanData,
+    start_ns: u64,
+    inner: Option<Inner>,
+}
+
+priv struct Tracker { ids: otel.IdGenerator, open: Vec<OpenSpan> }
+
+priv fn attribute(f: std.log.Field) -> otel.Attribute {
+    match f {
+        .Str(k, v) => otel.Attribute.str(k.to_owned(), v.to_owned()),
+        .Int(k, v) => otel.Attribute.int(k.to_owned(), v),
+        .Uint(k, v) => if v <= std.i64.MAX.to_u64() {
+            otel.Attribute.int(k.to_owned(), v.to_i64())
+        } else {
+            otel.Attribute.str(k.to_owned(), "$v")
+        },
+        .Float(k, v) => otel.Attribute.float(k.to_owned(), v),
+        .Bool(k, v) => otel.Attribute.bool(k.to_owned(), v),
+    }
+}
+
+priv fn kind_of(name: str) -> otel.SpanKind {
+    if name == "server" { return .Server }
+    if name == "client" { return .Client }
+    if name == "producer" { return .Producer }
+    if name == "consumer" { return .Consumer }
+    .Internal
+}
+
+/// Applies `fields` to `data`, taking the reserved `otel.*` ones out of the attributes.
+priv fn apply(mut data: otel.SpanData, fields: [std.log.Field]) {
+    for f in fields {
+        if f is .Str(k, v) {
+            if k == "otel.kind" { data.kind = kind_of(v.to_owned()); continue }
+            if k == "otel.status_message" { data.status = otel.SpanStatus.error(v.to_owned()); continue }
+            if k == "otel.tracestate" {
+                data.context.trace_state = try { otel.parse_tracestate(v.to_owned())? } catch { _ => otel.TraceState.empty() }
+                continue
+            }
+        }
+        let a: otel.Attribute = attribute(f)
+        if !otel.upsert_attribute(mut data.attributes, a.key, a.value.clone(), MAX_ATTRIBUTES, MAX_TEXT) {
+            data.dropped_attributes_count += 1
+        }
+    }
+}
+
+priv fn wall_ns() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns > 0 { ns.to_u64() } else { 0 }
+}
+
+priv fn Tracker.innermost(t: Tracker) -> Option<u64> {
+    let job: u64 = std.tasks.job_id()
+    let n: u64 = t.open.len()
+    for k in 0..n {
+        if t.open[n - 1 - k].job == job { return .Some(n - 1 - k) }
+    }
+    .None
+}
+
+priv fn Tracker.position(t: Tracker, context: std.log.SpanContext) -> Option<u64> {
+    let n: u64 = t.open.len()
+    for k in 0..n {
+        if t.open[n - 1 - k].data.context.span.span_id == context.span_id { return .Some(n - 1 - k) }
+    }
+    .None
+}
+
+priv fn Tracker.current(t: Tracker) -> Option<std.log.SpanContext> {
+    match t.innermost() { .Some(i) => .Some(t.open[i].data.context.span), .None => .None }
+}
+
+/// Opens a span under `parent`, else under the job's innermost span, else as a sampled-or-not root.
+priv fn Tracker.begin(
+    mut t: Tracker,
+    sampling: Sampling,
+    parent: Option<std.log.SpanContext>,
+    target: str,
+    name: str,
+    fields: [std.log.Field],
+    now: (u64, u64),
+    inner: Option<Inner>,
+) -> Option<std.log.SpanContext> {
+    if t.open.len() >= MAX_OPEN_SPANS { return .None }
+    let above: Option<std.log.SpanContext> = if parent is .Some(_) { parent } else { t.current() }
+    let trace_id: std.log.TraceId = match above { .Some(p) => p.trace_id, .None => t.ids.next_trace_id() }
+    let keep: bool = match above { .Some(p) => p.is_sampled(), .None => sampling_keeps(sampling, trace_id) }
+    let state: otel.TraceState = otel.TraceState.empty()
+    if above is .Some(p) {
+        if t.position(p) is .Some(i) { state = t.open[i].data.context.trace_state.clone() }
+    } else if keep {
+        let th: str = sampling_trace_state(sampling)
+        if th.len() > 0 { try { state.insert("ot", th)? } catch { _ => () } }
+    }
+    let span: std.log.SpanContext = std.log.SpanContext {
+        trace_id,
+        span_id: t.ids.next_span_id(),
+        flags: if keep { otel.TRACE_FLAG_SAMPLED } else { 0u8 },
+    }
+    let data: otel.SpanData = otel.SpanData {
+        context: otel.TraceContext { span, trace_state: move state },
+        parent_span_id: match above { .Some(p) => .Some(p.span_id), .None => .None },
+        parent_is_remote: match above { .Some(p) => p.is_remote, .None => false },
+        name: name.clone(),
+        start_time_unix_nano: now.0,
+        scope: otel.Scope.new(target),
+    }
+    apply(mut data, fields)
+    t.open.push(OpenSpan { job: std.tasks.job_id(), data: move data, start_ns: now.1, inner })
+    .Some(span)
+}
+
+priv fn finish(
+    move span: OpenSpan,
+    status: std.log.SpanStatus,
+    fields: [std.log.Field],
+    now_ns: u64,
+) -> otel.SpanData {
+    let OpenSpan { data, start_ns, .. } = move span
+    apply(mut data, fields)
+    // Monotonic length, so a wall-clock jump cannot make it negative.
+    data.end_time_unix_nano = data.start_time_unix_nano.saturating_add(now_ns.saturating_sub(start_ns))
+    match status {
+        .Ok => if !(data.status.code is .Error) { data.status = otel.SpanStatus.ok() },
+        .Error => if !(data.status.code is .Error) { data.status = otel.SpanStatus.error("") },
+        .Unset => (),
+    }
+    data
+}
+
+/// Every [[Sink]] gets its own id sequence, also two that share one [[Telemetry]].
+priv fn tracker_new(t: Telemetry) -> std.sync.Mutex<Tracker> {
+    let ids: otel.IdGenerator = otel.IdGenerator.seeded(std.rand.splitmix_mix(t.seed ^ std.sync.next_unique_id()))
+    std.sync.Mutex.new<Tracker>(Tracker { ids, open: [] })
+}
+
+priv fn tracker_close(move state: std.sync.Mutex<Tracker>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// Records spans and events for [[run]] to export, and passes both on to the `std.Log` outside.
+/// Spans belong to a job: hand a forked task `Spans.current()` through `std.Log.span_at`.
+pub layer Sink(t: Telemetry): std.Log, Spans needs { std.Log, std.sys.Clock } {
+    let tracker: std.sync.Mutex<Tracker> = tracker_new(t)
+    defer tracker_close(move tracker)
+
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        level.severity() >= t.settings.min_level.severity() || std.Log.enabled(level, target)
+    }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let context: Option<std.log.SpanContext> = if ctx is .Some(_) {
+            ctx
+        } else {
+            std.sync.Mutex.with(tracker) { mut tr => tr.current() }
+        }
+        if level.severity() >= t.settings.min_level.severity() {
+            let attributes: Vec<otel.Attribute> = Vec.with_capacity(fields.len())
+            for f in fields { attributes.push(attribute(f)) }
+            enqueue(t, .Log(LogRecord {
+                time_ns: wall_ns(), level, target: target.clone(), body: msg.clone(), attributes, context,
+            }))
+        }
+        std.Log.emit(level, target, context, msg, fields)
+    }
+
+    fn begin_span(
+        level: std.log.Level,
+        target: str,
+        parent: Option<std.log.SpanContext>,
+        name: str,
+        fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        let inner: Option<Inner> = match std.Log.begin_span(level, target, parent, name, fields) {
+            .Some(open) => {
+                let (context, above, start_ns) = std.log.SpanOpen.into_parts(move open)
+                .Some(Inner { context, parent: above, start_ns })
+            },
+            .None => .None,
+        }
+        let now: (u64, u64) = (wall_ns(), std.sys.Clock.now())
+        let sampling: Sampling = t.settings.sampling
+        let opened: Option<std.log.SpanContext> = std.sync.Mutex.with(tracker) { mut tr =>
+            tr.begin(sampling, parent, target, name, fields, now, inner)
+        }
+        match opened {
+            .Some(span) => {
+                if span.is_sampled() && links_spans(t) {
+                    note_span(t, SpanEvent { at_ns: now.1, task: std.tasks.job_id(), opened: true, context: span })
+                }
+                .Some(std.log.SpanOpen.new(span, .None, now.1))
+            },
+            // Too many open spans: hand the inner one through so it still ends.
+            .None => match inner {
+                .Some(i) => .Some(std.log.SpanOpen.new(i.context, i.parent, i.start_ns)),
+                .None => .None,
+            },
+        }
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let (context, parent, start_ns) = std.log.SpanOpen.into_parts(move open)
+        let now_ns: u64 = std.sys.Clock.now()
+        let found: Option<OpenSpan> = std.sync.Mutex.with(tracker) { mut tr =>
+            match tr.position(context) { .Some(i) => tr.open.try_remove(i), .None => .None }
+        }
+        match move found {
+            .Some(span) => {
+                if span.inner is .Some(i) {
+                    std.Log.end_span(std.log.SpanOpen.new(i.context, i.parent, i.start_ns), status, fields)
+                }
+                if context.is_sampled() {
+                    if links_spans(t) {
+                        note_span(t, SpanEvent { at_ns: now_ns, task: span.job, opened: false, context })
+                    }
+                    enqueue(t, .Span(finish(move span, status, fields, now_ns)))
+                }
+            },
+            .None => std.Log.end_span(std.log.SpanOpen.new(context, parent, start_ns), status, fields),
+        }
+    }
+
+    fn current() -> Option<std.log.SpanContext> {
+        std.sync.Mutex.with(tracker) { mut tr => tr.current() }
+    }
+
+    fn trace_state() -> str {
+        std.sync.Mutex.with(tracker) { mut tr =>
+            match tr.innermost() { .Some(i) => tr.open[i].data.context.trace_state.to_header(), .None => "" }
+        }
+    }
+
+    fn annotate(fields: [std.log.Field]) {
+        std.sync.Mutex.with(tracker) { mut tr =>
+            if tr.innermost() is .Some(i) { apply(mut tr.open[i].data, fields) }
+        }
+    }
+
+    fn record_error(kind: str, message: str) {
+        let at: u64 = wall_ns()
+        std.sync.Mutex.with(tracker) { mut tr =>
+            if tr.innermost() is .Some(i) {
+                tr.open[i].data.status = otel.SpanStatus.error(message)
+                if tr.open[i].data.events.len() < MAX_EVENTS {
+                    tr.open[i].data.events.push(otel.Event {
+                        name: "exception",
+                        time_unix_nano: at,
+                        attributes: [
+                            otel.Attribute.str("exception.type", kind),
+                            otel.Attribute.str("exception.message", message),
+                        ],
+                    })
+                } else {
+                    tr.open[i].data.dropped_events_count += 1
+                }
+            }
+        }
+    }
+}

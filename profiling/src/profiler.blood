@@ -1,0 +1,232 @@
+/// Samples the running program's stacks and hands `maple` one CPU profile per window.
+namespace maple_profiling
+
+/// `hz` samples per second of CPU time (1 to 1000). One profile leaves every `window_ms`.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub hz: u32 = 100,
+    pub window_ms: u64 = 60_000,
+}
+
+/// The C sampler. Only `main` can hand it out: `provide { maple_profiling.Sampler }`.
+pub shareable extern service Sampler {
+    fn start(hz: u32) -> i32 = "maple_prof_start";
+    fn stop() = "maple_prof_stop";
+    fn wait(ms: u32) -> i32 = "maple_prof_wait";
+    fn read(mut out: [u64]) -> u64 = "maple_prof_read";
+    fn dropped() -> u64 = "maple_prof_dropped";
+    fn cpu_ns() -> u64 = "maple_prof_cpu_ns";
+    fn resolve(address: u64, mut name: [u8], mut file: [u8], mut out: [u64]) = "maple_prof_resolve";
+}
+
+/// Called by the signal handler on the interrupted thread.
+@c_fn("maple_prof_task", signal_safe: true)
+priv fn running_task() -> u64 { std.tasks.job_id() }
+
+priv const DRAIN_MS: u32 = 250
+priv const SAMPLE_WORDS: u64 = 132
+priv const MAX_KNOWN: u64 = 65_536
+priv const MAX_NAME: u64 = 1024
+
+/// A code address, named. `start` is 0 without symbols, `own` marks Blood code.
+priv struct Place { frame: maple.Frame, start: u64, keeps_frame: bool, own: bool }
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+/// `blood$app_app.charge_<hash>$<hash>` is `app.charge`. The first hash marks one copy of a generic function.
+priv fn readable(symbol: str) -> str from {} {
+    if !symbol.starts_with("blood$") { return symbol.clone() }
+    let from: u64 = 6
+    let to: u64 = symbol.len()
+    if to > from + 33 && symbol.byte(to - 33) == '$' { to -= 33 }
+    let hash: u64 = to
+    while hash > from && is_hex(symbol.byte(hash - 1)) { hash -= 1 }
+    if to - hash >= 20 && hash > from + 1 && symbol.byte(hash - 1) == '_' { to = hash - 1 }
+    let dot: u64 = from
+    while dot < to && symbol.byte(dot) != '.' { dot += 1 }
+    // The package comes first, then `_`, then a namespace that starts with the same word.
+    let head: u64 = dot - from
+    if dot < to && head % 2 == 1 {
+        let half: u64 = head / 2
+        if symbol.byte(from + half) == '_' && symbol[from..from + half] == symbol[from + half + 1..dot] {
+            from += half + 1
+        }
+    }
+    symbol[from..to].clone()
+}
+
+priv fn text_of(raw: [u8]) -> str from {} {
+    let n: u64 = 0
+    while n < raw.len() && raw[n] != 0u8 { n += 1 }
+    (try std.bytes.to_str(raw[0..n])).ok() ?? ""
+}
+
+priv fn base_name(path: str) -> str from {} {
+    let at: u64 = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+priv fn look_up(address: u64) -> Place needs { Sampler } {
+    let name: Vec<u8> = Vec.filled(MAX_NAME, 0u8)
+    let file: Vec<u8> = Vec.filled(MAX_NAME, 0u8)
+    let out: Vec<u64> = Vec.filled(3, 0u64)
+    Sampler.resolve(address, mut name, mut file, mut out)
+    let raw: str = text_of(name.view_of())
+    let symbol: str = readable(raw)
+    let named: bool = symbol.len() > 0
+    // One frame per function; code without a name keeps its address inside the file.
+    let at: u64 = if named && out[0] > 0 { out[0] } else { address }
+    Place {
+        frame: maple.Frame { name: symbol, file: base_name(text_of(file.view_of())), address: at.saturating_sub(out[1]) },
+        start: if named { out[0] } else { 0 },
+        keeps_frame: out[2] != 0,
+        own: raw.starts_with("blood$"),
+    }
+}
+
+/// Resolved addresses, kept between windows, and the frames of the profile being built.
+/// `own` is whether any of them is Blood code with a name.
+priv struct Names { known: Map<u64, u64>, places: Vec<Place>, index: Map<u64, u32>, frames: Vec<maple.Frame>, own: bool }
+
+priv fn Names.new() -> Names {
+    Names { known: Map.new<u64, u64>(), places: [], index: Map.new<u64, u32>(), frames: [], own: false }
+}
+
+/// Hands over the frames of a finished profile. Only here may old places go: their indexes are free.
+priv fn Names.finish(mut n: Names) -> Vec<maple.Frame> {
+    n.index.clear()
+    if n.places.len() >= MAX_KNOWN { n.known.clear(); n.places.clear() }
+    std.mem.replace<Vec<maple.Frame>>(mut n.frames, [])
+}
+
+priv fn Names.place(mut n: Names, address: u64) -> u64 needs { Sampler } {
+    if (try n.known.get(address)).ok() is .Some(i) { return i }
+    let i: u64 = n.places.len()
+    n.places.push(look_up(address))
+    n.known.insert(address, i)
+    i
+}
+
+/// The frame index of `address` in the current profile.
+priv fn Names.frame(mut n: Names, address: u64) -> u32 needs { Sampler } {
+    let p: u64 = n.place(address)
+    let key: u64 = if n.places[p].start > 0 { n.places[p].start } else { address }
+    if (try n.index.get(key)).ok() is .Some(i) { return i }
+    let i: u32 = n.frames.len().to_u32()
+    n.own = n.own || n.places[p].own
+    n.frames.push(n.places[p].frame.clone())
+    n.index.insert(key, i)
+    i
+}
+
+/// Whether `pc`'s function was called from `caller` without a frame of its own to show it.
+priv fn Names.frameless(mut n: Names, pc: u64, caller: u64) -> bool needs { Sampler } {
+    if caller == 0 { return false }
+    let leaf: u64 = n.place(pc)
+    let above: u64 = n.place(caller - 1)
+    n.places[above].start > 0 && n.places[above].start != n.places[leaf].start && !n.places[leaf].keeps_frame
+}
+
+/// Turns one raw sample into frame indexes, leaf first. Return addresses point past the call.
+priv fn Names.stack(mut n: Names, words: [u64]) -> Vec<u32> needs { Sampler } {
+    let depth: u64 = words[3]
+    let stack: Vec<u32> = Vec.with_capacity(depth + 1)
+    stack.push(n.frame(words[4]))
+    let caller: u64 = words[2]
+    if (depth < 2 || words[5] != caller) && n.frameless(words[4], caller) { stack.push(n.frame(caller - 1)) }
+    for k in 1..depth { stack.push(n.frame(words[4 + k] - 1)) }
+    stack
+}
+
+priv struct Job { port: maple.ProfilePort, hz: u32, window_ns: u64 }
+
+priv fn drain(mut names: Names, mut samples: Vec<maple.ProfileSample>, mut words: Vec<u64>) needs { Sampler } {
+    loop {
+        if Sampler.read(mut words) == 0 { break }
+        let stack: Vec<u32> = names.stack(words.view_of())
+        samples.push(maple.ProfileSample { at_ns: words[0], task: words[1], stack })
+    }
+}
+
+/// The profiler's own thread: collects until [[Sampler.stop]], one profile per window.
+priv fn collect(move job: Job) needs { Sampler, std.sys.Clock } {
+    let Job { port, hz, window_ns } = move job
+    let names: Names = Names.new()
+    let words: Vec<u64> = Vec.filled(SAMPLE_WORDS, 0u64)
+    let sampling: bool = true
+    let warned: bool = false
+    while sampling {
+        let start_ns: u64 = std.sys.Clock.now()
+        let start_unix_ns: u64 = std.num.max<i64>(std.sys.Clock.wall().ns, 0).to_u64()
+        let cpu_before: u64 = Sampler.cpu_ns()
+        let samples: Vec<maple.ProfileSample> = []
+        while sampling && std.sys.Clock.now() - start_ns < window_ns {
+            sampling = Sampler.wait(DRAIN_MS) != 0
+            drain(mut names, mut samples, mut words)
+        }
+        let dropped: u64 = Sampler.dropped()
+        let frames: Vec<maple.Frame> = names.finish()
+        if samples.len() == 0 { continue }
+        if !warned && !names.own {
+            warned = true
+            port.warn("The CPU profile has no function names. Build with `blood build --symbols`.")
+        }
+        // Each sample stands for an equal share of the CPU time used, also when signals merged.
+        let cpu_ns: u64 = Sampler.cpu_ns().saturating_sub(cpu_before)
+        port.send(maple.Profile {
+            start_ns, start_unix_ns,
+            duration_ns: std.sys.Clock.now() - start_ns,
+            period_ns: 1_000_000_000 / hz.to_u64(),
+            sample_ns: cpu_ns / (samples.len() + dropped),
+            frames, samples,
+        })
+    }
+    port.close()
+}
+
+priv fn start(t: maple.Telemetry, config: Config) -> Option<std.sys.Thread<()>> needs { Sampler, std.sys.Clock, std.sys.Threads } {
+    if !t.exports() { return .None }
+    let hz: u32 = std.num.min<u32>(std.num.max<u32>(config.hz, 1), 1000)
+    let window_ns: u64 = std.num.max<u64>(config.window_ms, 1_000).saturating_mul(1_000_000)
+    let rc: i32 = Sampler.start(hz)
+    if rc != 0 {
+        t.warn("CPU profiling is off: errno $rc. Another profiler may own SIGPROF.")
+        return .None
+    }
+    let spawned = std.sys.Thread.spawn(
+        Job { port: t.profile_port(), hz, window_ns },
+        std.sys.Thread.Options { name: .Some("maple-profiler") },
+        { move job => collect(move job) },
+    )
+    match move spawned {
+        .Ok(thread) => .Some(move thread),
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failed
+            let Job { port, .. } = move arg
+            port.close()
+            Sampler.stop()
+            t.warn("CPU profiling is off: no thread (${error.kind}).")
+            .None
+        },
+    }
+}
+
+priv fn stop(move profiler: Option<std.sys.Thread<()>>) needs { Sampler } {
+    match move profiler {
+        .Some(thread) => {
+            Sampler.stop()
+            std.sys.Thread.join(move thread)
+        },
+        .None => (),
+    }
+}
+
+/// Profiles the whole process while `body` runs. Goes inside [[maple.run]], around [[maple.Sink]].
+// `@inline` for the reason `maple.run` has it: `body` provides layers.
+@inline
+pub fn run<R: ?Discard>(t: maple.Telemetry, config: Config = Config {}, body: () -> R from { body }) -> R needs { Sampler, std.sys.Clock, std.sys.Threads } {
+    let profiler: Option<std.sys.Thread<()>> = start(t, config)
+    defer stop(move profiler)
+    body()
+}

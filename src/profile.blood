@@ -1,0 +1,272 @@
+/// CPU profiles: what a sampler hands in, their link to spans, and the OTLP encoding.
+namespace maple
+
+/// One function of the program. `name` is empty for code without symbols; then `file` and
+/// `address`, the offset inside it, say where it is.
+@derive(Eq, Show)
+pub struct Frame { pub name: str, pub file: str, pub address: u64 }
+
+/// One stack, leaf first, as indexes into [[Profile.frames]]. `task` is `std.tasks.job_id()`.
+pub struct ProfileSample { pub at_ns: u64, pub task: u64, pub stack: Vec<u32> }
+
+/// One window of samples. `start_ns` and `at_ns` are on `std.sys.Clock.now()`.
+pub struct Profile {
+    pub start_ns: u64,
+    pub start_unix_ns: u64,
+    pub duration_ns: u64,
+    /// The time between samples that was asked for.
+    pub period_ns: u64,
+    /// The CPU time each sample stands for.
+    pub sample_ns: u64,
+    pub frames: Vec<Frame>,
+    pub samples: Vec<ProfileSample>,
+}
+
+@derive(Copy)
+priv struct Link { trace_id: std.log.TraceId, span_id: std.log.SpanId }
+
+/// Samples of one stack in one span. `link` 0 means no span, else `links[link - 1]`.
+priv struct Group { stack: Vec<u32>, link: u32, at_unix_ns: Vec<u64> }
+
+priv struct LinkedProfile {
+    start_unix_ns: u64,
+    duration_ns: u64,
+    period_ns: u64,
+    sample_ns: u64,
+    id: (u64, u64),
+    frames: Vec<Frame>,
+    links: Vec<Link>,
+    groups: Vec<Group>,
+}
+
+priv const MAX_SPAN_EVENTS: u64 = 131_072
+
+/// A span opening or closing on a task, for finding out which one a sample fell into.
+@derive(Copy)
+priv struct SpanEvent { at_ns: u64, task: u64, opened: bool, context: std.log.SpanContext }
+
+/// Span events since the last profile, and the spans still open before them.
+priv struct SpanLog { events: Vec<SpanEvent>, open: Vec<SpanEvent>, full: bool }
+
+priv fn span_log_record(mut l: SpanLog, event: SpanEvent) {
+    if l.events.len() >= MAX_SPAN_EVENTS { l.full = true; return }
+    l.events.push(event)
+}
+
+priv fn SpanLog.apply(mut l: SpanLog, e: SpanEvent) {
+    if e.opened { l.open.push(e); return }
+    let n: u64 = l.open.len()
+    for k in 0..n {
+        if l.open[n - 1 - k].context.span_id == e.context.span_id {
+            let _ = l.open.try_remove(n - 1 - k)
+            return
+        }
+    }
+}
+
+priv fn SpanLog.running(l: SpanLog, task: u64) -> Option<std.log.SpanContext> {
+    let n: u64 = l.open.len()
+    for k in 0..n {
+        if l.open[n - 1 - k].task == task { return .Some(l.open[n - 1 - k].context) }
+    }
+    .None
+}
+
+priv fn group_key(stack: [u32], link: u32) -> Vec<u32> {
+    let key: Vec<u32> = Vec.with_capacity(stack.len() + 1)
+    key.push(link)
+    for i in stack { key.push(i) }
+    key
+}
+
+/// Replays the span events alongside the samples, both in time order, and folds equal stacks.
+priv fn link_samples(mut l: SpanLog, move p: Profile, id: (u64, u64)) -> LinkedProfile {
+    let Profile { start_ns, start_unix_ns, duration_ns, period_ns, sample_ns, frames, samples } = move p
+    let links: Vec<Link> = []
+    let link_of: Map<u64, u32> = Map.new<u64, u32>()
+    let groups: Vec<Group> = []
+    let group_of: Map<Vec<u32>, u64> = Map.new<Vec<u32>, u64>()
+    let events: Vec<SpanEvent> = std.mem.replace<Vec<SpanEvent>>(mut l.events, [])
+    let next: u64 = 0
+    for s in move samples {
+        let ProfileSample { at_ns, task, stack } = move s
+        while next < events.len() && events[next].at_ns <= at_ns { l.apply(events[next]); next += 1 }
+        let link: u32 = 0
+        if l.running(task) is .Some(c) {
+            let span: [u8; 8] = c.span_id.to_bytes()
+            let key: u64 = std.bytes.load_u64_le(span[0..8], 0)
+            link = link_of.get(key) ?? 0
+            if link == 0 {
+                links.push(Link { trace_id: c.trace_id, span_id: c.span_id })
+                link = links.len().to_u32()
+                link_of.insert(key, link)
+            }
+        }
+        let at_unix_ns: u64 = start_unix_ns + at_ns.saturating_sub(start_ns)
+        let key: Vec<u32> = group_key(stack.view_of(), link)
+        if (try group_of.get(key)).ok() is .Some(g) {
+            groups[g].at_unix_ns.push(at_unix_ns)
+        } else {
+            group_of.insert(move key, groups.len())
+            groups.push(Group { stack: move stack, link, at_unix_ns: [at_unix_ns] })
+        }
+    }
+    // What came after the window belongs to the next one. A full log missed ends, so it starts over.
+    let end_ns: u64 = start_ns + duration_ns
+    while next < events.len() && events[next].at_ns <= end_ns { l.apply(events[next]); next += 1 }
+    for k in next..events.len() { l.events.push(events[k]) }
+    if l.full { l.full = false; l.events.clear(); l.open.clear() }
+    LinkedProfile { start_unix_ns, duration_ns, period_ns, sample_ns, id, frames, links, groups }
+}
+
+/// A sampler's end of the exporter. It is owned, so it can move to the sampler's own thread.
+pub linear struct ProfilePort {
+    priv queue: std.sync.Sink<Item>,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    priv seed: u64,
+}
+
+/// Starts remembering which span each task runs, and returns where to send profiles.
+/// For samplers such as `maple_profiling`; close the port before [[run]] ends.
+pub fn Telemetry.profile_port(t: Telemetry) -> ProfilePort {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(t.linking, |on: std.sync.Atomic<bool>| -> () { on.store(true, .Release) })
+    ProfilePort { queue: std.sync.Channel.sink<Item>(t.queue), state: std.sync.Shared.share(t.state), seed: t.seed }
+}
+
+pub fn ProfilePort.send(port: ProfilePort, move profile: Profile) {
+    let id: (u64, u64) = (std.rand.splitmix_mix(port.seed ^ profile.start_ns), std.rand.splitmix_mix(port.seed ^ profile.start_unix_ns))
+    let linked: LinkedProfile = std.sync.Shared.with_mutex(port.state) { mut s => link_samples(mut s.spans, move profile, id) }
+    ProfilePort.push(port, .Profile(move linked))
+}
+
+/// Logs a problem of the sampler itself, next to the app's own logs.
+pub fn ProfilePort.warn(port: ProfilePort, message: str) needs { std.sys.Clock } {
+    ProfilePort.push(port, .Log(own_warning(message)))
+}
+
+priv fn ProfilePort.push(port: ProfilePort, move item: Item) {
+    match port.queue.try_send(move item) {
+        .Ok(_) => (),
+        .Err(_) => std.sync.Shared.with_mutex(port.state) { mut s => s.stats.dropped += 1 },
+    }
+}
+
+pub fn ProfilePort.close(move port: ProfilePort) {
+    let ProfilePort { queue, state, .. } = move port
+    std.sync.Sink.release<Item>(move queue)
+    std.sync.Shared.release_mutex<State>(move state)
+}
+
+/// Strings of an OTLP profiles dictionary; index 0 is the empty one.
+priv struct Strings { all: Vec<str>, index: Map<str, i32> }
+
+priv fn Strings.at(mut s: Strings, text: str) -> i32 {
+    if text.len() == 0 { return 0 }
+    if (try s.index.get(text)).ok() is .Some(i) { return i }
+    let i: i32 = s.all.len().to_i32()
+    s.all.push(text.clone())
+    s.index.insert(text.clone(), i)
+    i
+}
+
+priv fn write_cpu_type(mut w: proto.Writer, field: proto.FieldNumber, mut s: Strings) {
+    let m: u64 = w.begin_message(field)
+    w.int32(1, s.at("cpu"))
+    w.int32(2, s.at("nanoseconds"))
+    w.end_message(field, m)
+}
+
+priv fn write_empty(mut w: proto.Writer, field: proto.FieldNumber) {
+    let m: u64 = w.begin_message(field)
+    w.end_message(field, m)
+}
+
+/// Location, function and stack N + 1 are frame, frame and group N: index 0 means "none".
+priv fn write_dictionary(mut w: proto.Writer, p: LinkedProfile, mut s: Strings) {
+    let files: Vec<str> = []
+    let file_of: Map<str, i32> = Map.new<str, i32>()
+    write_empty(mut w, 1)
+    for f in p.frames.view_of() {
+        if f.file.len() == 0 || file_of.contains(f.file) { continue }
+        files.push(f.file.clone())
+        file_of.insert(f.file.clone(), files.len().to_i32())
+        let m: u64 = w.begin_message(1)
+        w.int32(4, s.at(f.file))
+        w.end_message(1, m)
+    }
+    write_empty(mut w, 2)
+    write_empty(mut w, 3)
+    for i in 0..p.frames.len() {
+        let m: u64 = w.begin_message(2)
+        w.int32(1, file_of.get(p.frames[i].file) ?? 0)
+        w.uint64(2, p.frames[i].address)
+        if p.frames[i].name.len() > 0 {
+            let line: u64 = w.begin_message(3)
+            w.int32(1, i.to_i32() + 1)
+            w.end_message(3, line)
+        }
+        w.end_message(2, m)
+        let g: u64 = w.begin_message(3)
+        w.int32(1, s.at(p.frames[i].name))
+        w.end_message(3, g)
+    }
+    write_empty(mut w, 4)
+    for l in p.links.view_of() {
+        let m: u64 = w.begin_message(4)
+        let trace: [u8; 16] = l.trace_id.to_bytes()
+        w.bytes(1, trace[0..16])
+        let span: [u8; 8] = l.span_id.to_bytes()
+        w.bytes(2, span[0..8])
+        w.end_message(4, m)
+    }
+    for text in s.all.view_of() { w.present_string(5, text) }
+    write_empty(mut w, 6)
+    write_empty(mut w, 7)
+    for g in p.groups.view_of() {
+        let m: u64 = w.begin_message(7)
+        let locations: Vec<i32> = Vec.with_capacity(g.stack.len())
+        for i in g.stack.view_of() { locations.push(i.to_i32() + 1) }
+        w.packed_int32(1, locations.view_of())
+        w.end_message(7, m)
+    }
+}
+
+/// An `ExportProfilesServiceRequest`, wire version `v1development` 1.
+priv fn encode_profile(resource: otel.Resource, p: LinkedProfile) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    let s: Strings = Strings { all: [""], index: Map.new<str, i32>() }
+    let all: u64 = w.begin_message(1)
+    let res: u64 = w.begin_message(1)
+    write_attributes(mut w, 1, resource.attributes.view_of())
+    w.end_message(1, res)
+    let scoped: u64 = w.begin_message(2)
+    let scope: u64 = w.begin_message(1)
+    w.string(1, "maple_profiling")
+    w.string(2, SDK_VERSION)
+    w.end_message(1, scope)
+    let profile: u64 = w.begin_message(2)
+    write_cpu_type(mut w, 1, mut s)
+    for i in 0..p.groups.len() {
+        let sample: u64 = w.begin_message(2)
+        w.int32(1, i.to_i32() + 1)
+        w.int32(3, p.groups[i].link.to_i32())
+        w.packed_int64(4, Vec.filled(p.groups[i].at_unix_ns.len(), p.sample_ns.to_i64()).view_of())
+        w.packed_fixed64(5, p.groups[i].at_unix_ns.view_of())
+        w.end_message(2, sample)
+    }
+    w.fixed64(3, p.start_unix_ns)
+    w.uint64(4, p.duration_ns)
+    write_cpu_type(mut w, 5, mut s)
+    w.int64(6, p.period_ns.to_i64())
+    let id: Vec<u8> = Vec.with_capacity_u8(16)
+    for k in 0..8u64 { id.push(((p.id.0 >> (k * 8)) & 0xff).to_u8()) }
+    for k in 0..8u64 { id.push(((p.id.1 >> (k * 8)) & 0xff).to_u8()) }
+    w.bytes(7, id.view_of())
+    w.end_message(2, profile)
+    w.end_message(2, scoped)
+    w.end_message(1, all)
+    let dictionary: u64 = w.begin_message(2)
+    write_dictionary(mut w, p, mut s)
+    w.end_message(2, dictionary)
+    w.finish()
+}

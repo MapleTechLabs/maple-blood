@@ -1,0 +1,85 @@
+/// Spans for `http` servers and clients, joined across services with W3C trace headers.
+namespace maple
+
+priv fn method_name(m: http.Method) -> str from {} {
+    let shown: str = "$m"
+    let from: u64 = 0
+    for i in 0..shown.len() { if shown.byte(i) == '.' { from = i + 1 } }
+    std.text.ascii_upper_str(shown[from..shown.len()].clone()).clone()
+}
+
+/// Wraps an `http.App`: one server span per request, named by its route.
+pub layer TracedApp: http.App needs { http.App, std.Log, Spans } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method: str = method_name(req.method())
+        let route: str = match req.route_pattern() { .Some(p) => p.to_owned(), .None => "" }
+        let parent: Option<std.log.SpanContext> = match req.header("traceparent") {
+            .Some(raw) => std.log.SpanContext.parse_traceparent(raw),
+            .None => .None,
+        }
+        // `tracestate` means nothing without the `traceparent` it came with.
+        let state: str = if parent is .Some(_) { req.header("tracestate") ?? "" } else { "" }
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        let name: str = if route.len() > 0 { "$method $route" } else { method.clone() }
+        let s: std.log.Span = std.Log.span_at(.Info, "maple.http", parent, name, [
+            .Str("otel.kind", "server"),
+            .Str("otel.tracestate", state),
+            .Str("http.request.method", method),
+            .Str("url.path", path),
+        ])
+        if route.len() > 0 { Spans.annotate([.Str("http.route", route)]) }
+        let res: http.Response = http.App.handle(mut req)
+        // A 4xx is the caller's mistake, so only a 5xx fails a server span.
+        let status: std.log.SpanStatus = if res.status >= 500 { .Error } else { .Unset }
+        s.end_with(status, [.Int("http.response.status_code", res.status.to_i64())])
+        res
+    }
+}
+
+priv fn without_query(url: str) -> str from {} {
+    for i in 0..url.len() {
+        if url.byte(i) == '?' || url.byte(i) == '#' { return url[0..i].clone() }
+    }
+    url.clone()
+}
+
+/// Wraps the app's `http.Client`: a client span per request until its headers arrive, and trace
+/// headers on every request. Provide it inside [[Sink]], never to [[run]].
+pub layer TracedClient: http.Client needs { http.Client, std.Log, Spans } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let method: str = method_name(req.method)
+        let s: std.log.Span = std.Log.span_at(.Info, "maple.http", .None, method, [
+            .Str("otel.kind", "client"),
+            .Str("http.request.method", method),
+            .Str("url.full", without_query(req.url)),
+        ])
+        let sent: Result<http.OpenedResponse, http.ClientError> = try http.Client.open(with_trace_headers(req.clone()))
+        match move sent {
+            .Ok(res) => {
+                let status: std.log.SpanStatus = if res.status >= 400 { .Error } else { .Unset }
+                s.end_with(status, [.Int("http.response.status_code", res.status.to_i64())])
+                res
+            },
+            .Err(e) => {
+                if e is .Request { kind, .. } { Spans.record_error(error_kind("$kind"), error_kind("$kind")) }
+                s.end_with(.Error, [])
+                fail e
+            },
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+
+    /// A batch gets trace headers but no span of its own per request.
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let traced: Vec<http.ClientRequest> = Vec.with_capacity(reqs.len())
+        for r in reqs { traced.push(with_trace_headers(r.clone())) }
+        http.Client.execute_all(traced.view_of(), max_in_flight)
+    }
+}

@@ -1,0 +1,14 @@
+/// `maple_profiling`: a CPU profiler for `maple`. Apart from it because it runs C.
+Package {
+    name: "maple_profiling"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [Dep { name: "maple", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    test_deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["maple_prof_*"]
+        common: Link { c_sources: ["native/sampler.c"] }
+        linux: Link { ld_flags: ["-pthread"] }
+    }
+}

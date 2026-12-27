@@ -1,0 +1,40 @@
+/// Span helpers for app code. `std.Log.with_span` works too, but cannot see which error passed.
+namespace maple
+
+/// `Db.Bad { code: 3 }` is of type `Db.Bad`: Blood has no type name at run time, `Show` has.
+priv fn error_kind(shown: str) -> str from {} {
+    for i in 0..shown.len() {
+        let c: u8 = shown.byte(i)
+        if c == ' ' || c == '(' || c == '{' { return shown[0..i].clone() }
+    }
+    shown.clone()
+}
+
+/// Runs `body` in a span and records its error. Blood lets no wrapper read an error that passes
+/// through with `fails`, so `body` returns a `Result`: `maple.span("charge") { => try charge(id) }?`.
+pub fn span<R, E: std.Show>(
+    name: str,
+    fields: [std.log.Field] = [],
+    body: () -> Result<R, E> from { body },
+) -> Result<R, E> needs { std.Log, Spans } {
+    let s: std.log.Span = std.Log.span(name, fields)
+    let result: Result<R, E> = body()
+    if result is .Err(e) {
+        if s.is_active() {
+            let shown: str = "$e"
+            Spans.record_error(error_kind(shown), shown)
+        }
+        s.set_status(.Error)
+    }
+    s.end()
+    result
+}
+
+/// Adds `traceparent` and `tracestate` for the current span to an outgoing request.
+priv fn with_trace_headers(move req: http.ClientRequest) -> http.ClientRequest needs { Spans } {
+    let .Some(context) = Spans.current() else { return req }
+    let state: str = Spans.trace_state()
+    let _ = try { req.headers.set("traceparent", context.to_traceparent())? } catch { _ => () }
+    if state.len() > 0 { let _ = try { req.headers.set("tracestate", state)? } catch { _ => () } }
+    req
+}

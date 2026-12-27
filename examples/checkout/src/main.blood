@@ -1,0 +1,79 @@
+/// A server that sends its traces, logs and CPU profiles to Maple. Try `curl localhost:8787/orders/1`, `/orders/13`
+/// and `/orders/2/quote`, which burns CPU. Build it with `--symbols`, or the profile has no names.
+namespace checkout
+
+@derive(Copy, Eq, Show)
+enum ChargeError { Declined { order: u64 } }
+
+fn charge(order: u64) -> u64 needs { std.Log } fails { ChargeError } {
+    std.Log.info("charging card", [.Uint("order.id", order)])
+    if order == 13 { fail ChargeError.Declined { order } }
+    order * 100
+}
+
+/// Stands in for real work: a price search that keeps one core busy for a moment.
+@inline(never)
+fn search_prices(order: u64) -> u64 {
+    let best: u64 = order
+    for i in 0..60_000_000u64 { best = (best ^ i).wrapping_mul(0x9E37_79B9_7F4A_7C15u64) }
+    best % 10_000
+}
+
+fn quote(order: u64) -> u64 needs { std.Log } {
+    let s: std.log.Span = std.Log.span("quote", [.Uint("order.id", order)])
+    let cents: u64 = search_prices(order)
+    s.end()
+    cents
+}
+
+layer Shop: http.App needs { std.Log, maple.Spans } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { 
+        b.add(.Get, "/orders/{id}", 0u32)?
+        b.add(.Get, "/orders/{id}/quote", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let order: u64 = match req.param(0) { .Some(raw) => std.num.parse_u64(raw) ?? 0, .None => 0 }
+        if req.route_id() == 1 { return http.Response.text(200, "quote ${quote(order)}\n") }
+        let paid: Result<u64, ChargeError> = maple.span("charge", [.Uint("order.id", order)]) { => try charge(order) }
+        match paid {
+            .Ok(cents) => http.Response.text(200, "paid $cents\n"),
+            .Err(e) => http.Response.text(500, "$e\n"),
+        }
+    }
+}
+
+fn listen(signals: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 8787)?
+    defer std.sys.Net.close_quiet(move listener)
+    http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 500 }, |_ms: u64| -> http.TickAction { .Continue })?
+}
+
+fn serve(signals: std.sys.SignalWatcher) -> bool needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    try { listen(signals)?; true } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("cannot serve: $kind"); false },
+        conflict => { std.sys.Stdio.eprintln("cannot serve: $conflict"); false },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Threads } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, maple_profiling.Sampler } {
+        // Before `maple.run`: on Linux, a thread started earlier would still die of SIGTERM.
+        let signals: std.sys.SignalWatcher = try { std.sys.Signals.open([.Term, .Int])? } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("cannot watch signals: $kind"); return 1 },
+        }
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let telemetry = maple.open(maple.Config { service_name: "checkout" })
+        defer telemetry.close()
+        let ok: bool = provide { http.ClientFetch(telemetry.fetch_config()) } {
+            maple.run(telemetry) { =>
+                maple_profiling.run(telemetry) { =>
+                    provide { maple.Sink(telemetry) } { provide { Shop, maple.TracedApp } { serve(signals) } }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("telemetry: ${telemetry.stats()}")
+        if ok { 0 } else { 1 }
+    }
+}

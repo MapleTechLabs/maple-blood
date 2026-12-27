@@ -1,0 +1,52 @@
+namespace maple_profiling
+
+test "Blood symbols read as namespace and function" {
+    let hash = "a677dffb90d1be618fe58b6a3a7fff2b"
+    assert readable("blood$$app_app.charge$$$hash") == "app.charge"
+    assert readable("blood$$maple_profiling_maple_profiling.run_5ee6574ccfeafe7deeef1c717116ba3bd$$$hash") == "maple_profiling.run"
+    assert readable("blood$$std.rt.pool_worker_run$$$hash") == "std.rt.pool_worker_run"
+    assert readable("blood$$shop_cart.add_face$$$hash") == "shop_cart.add_face"
+    assert readable("memcpy") == "memcpy"
+    assert readable("") == ""
+}
+
+test "a file name loses its folders" {
+    assert base_name("/usr/lib/libc.so.6") == "libc.so.6" && base_name("app") == "app" && base_name("") == ""
+}
+
+@inline(never)
+priv fn spin(ms: u64) -> u64 {
+    let until: u64 = std.perf.now_ns() + ms * 1_000_000
+    let x: u64 = 1
+    while std.perf.now_ns() < until { for i in 0..10_000u64 { x = (x ^ i).wrapping_mul(6364136223846793005u64) } }
+    x
+}
+
+test "busy code is sampled, the frame chain is walked and stop ends it" {
+    provide { Sampler } {
+        assert Sampler.start(0) != 0
+        assert Sampler.start(500) == 0
+        assert Sampler.start(500) != 0
+        assert spin(400) != 0
+        Sampler.stop()
+        assert Sampler.wait(1_000) == 0
+        let words: Vec<u64> = Vec.filled(SAMPLE_WORDS, 0u64)
+        let n: u64 = 0
+        let deep: u64 = 0
+        let last: u64 = 0
+        let here: u64 = std.tasks.job_id()
+        let mine: u64 = 0
+        while Sampler.read(mut words) > 0 {
+            n += 1
+            if words[3] > 2 { deep += 1 }
+            if words[1] == here { mine += 1 }
+            assert words[0] >= last
+            last = words[0]
+        }
+        assert n >= 20 && deep * 2 > n && mine * 2 > n
+        assert last <= std.perf.now_ns()
+        // It can start again after a stop.
+        assert Sampler.start(100) == 0
+        Sampler.stop()
+    }
+}

@@ -1,0 +1,183 @@
+/// Options, environment lookup and the resource stamped on every export.
+namespace maple
+
+pub const SDK_VERSION: str = "0.1.0"
+priv const US_ENDPOINT: str = "https://ingest.maple.dev"
+priv const EU_ENDPOINT: str = "https://ingest.eu.maple.dev"
+
+@derive(Copy, Eq, Show)
+pub enum Region { Us, Eu }
+
+/// Options for [[open]]. An empty field falls back to the environment, then to a default.
+/// Not `Show` on purpose: it holds the ingest key.
+pub struct Config {
+    pub service_name: str = "",
+    pub service_version: str = "",
+    pub service_namespace: str = "",
+    pub environment: str = "",
+    pub endpoint: str = "",
+    pub data_region: Option<Region> = .None,
+    pub ingest_key: str = "",
+    /// Share of new traces to keep, 0 to 1. A joined trace keeps its caller's decision.
+    pub sample_rate: Option<f64> = .None,
+    pub attributes: Vec<otel.Attribute> = [],
+    pub min_level: std.log.Level = .Info,
+    pub max_queue: u64 = 4096,
+    pub batch_size: u64 = 512,
+    pub flush_ms: u64 = 1_000,
+    pub shutdown_ms: u64 = 3_000,
+}
+
+/// `config` with every fallback applied.
+priv struct Settings {
+    endpoint: str,
+    headers: Vec<(str, str)>,
+    resource: otel.Resource,
+    sampling: Sampling,
+    min_level: std.log.Level,
+    batch_size: u64,
+    flush_ns: u64,
+    shutdown_ns: u64,
+    exports: bool,
+}
+
+priv fn env(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    let value: str = raw.trim()
+    if value.len() == 0 { .None } else { .Some(value) }
+}
+
+/// The first of `names` that is set and not blank.
+priv fn env_first(names: [str]) -> Option<str> needs { std.sys.Env } {
+    for name in names {
+        if env(name) is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+priv fn or_env(option: str, names: [str]) -> Option<str> needs { std.sys.Env } {
+    if option.len() > 0 { .Some(option.clone()) } else { env_first(names) }
+}
+
+priv fn region_endpoint(chosen: Option<Region>) -> str needs { std.sys.Env } {
+    let eu: bool = match chosen {
+        .Some(r) => r is .Eu,
+        .None => std.text.eq_ignore_ascii_case(env("MAPLE_REGION") ?? "us", "eu"),
+    }
+    if eu { EU_ENDPOINT.clone() } else { US_ENDPOINT.clone() }
+}
+
+priv fn without_trailing_slash(url: str) -> str from {} {
+    let end: u64 = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+priv fn is_commit_sha(text: str) -> bool {
+    if text.len() != 40 { return false }
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// `OTEL_EXPORTER_OTLP_HEADERS` belongs to `OTEL_EXPORTER_OTLP_ENDPOINT`, so it is read only when
+/// that endpoint is in use: another backend's credential must never reach Maple.
+priv fn export_headers(config: Config, uses_otlp_endpoint: bool) -> Vec<(str, str)> needs { std.sys.Env } {
+    let headers: Vec<(str, str)> = []
+    let key: Option<str> = or_env(config.ingest_key, ["MAPLE_INGEST_KEY"])
+    if uses_otlp_endpoint && env("OTEL_EXPORTER_OTLP_HEADERS") is .Some(raw) {
+        for (name, value) in move otel.parse_otlp_headers_env(raw) {
+            let reserved: bool = std.text.eq_ignore_ascii_case(name, "x-maple-sdk")
+                || std.text.eq_ignore_ascii_case(name, "user-agent")
+                || (key is .Some(_) && std.text.eq_ignore_ascii_case(name, "authorization"))
+            if !reserved { headers.push((name, value)) }
+        }
+    }
+    if key is .Some(k) { headers.push(("Authorization", "Bearer $k")) }
+    headers.push(("User-Agent", "maple-blood/$SDK_VERSION"))
+    headers.push(("x-maple-sdk", "maple-blood/$SDK_VERSION"))
+    headers
+}
+
+priv fn put(mut attributes: Vec<otel.Attribute>, key: str, value: str) {
+    if value.len() == 0 { return }
+    let _ = otel.upsert_attribute(mut attributes, key, .Str(value.clone()), 256u32, 0u32)
+}
+
+/// Later writers win: SDK values, then `OTEL_RESOURCE_ATTRIBUTES`, then `Config`.
+priv fn resolve_resource(config: Config, instance_id: str) -> otel.Resource needs { std.sys.Env } {
+    let from_env: otel.Resource = otel.resource_from_env()
+    let commit: str = env_first([
+        "COMMIT_SHA", "RAILWAY_GIT_COMMIT_SHA", "VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT",
+    ]) ?? ""
+    let environment: str = or_env(config.environment, [
+        "MAPLE_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "DEPLOYMENT_ENV", "VERCEL_ENV",
+    ]) ?? "development"
+    let out: Vec<otel.Attribute> = []
+    put(mut out, "service.name", "unknown")
+    put(mut out, "service.version", commit)
+    put(mut out, "service.instance.id", instance_id)
+    put(mut out, "telemetry.sdk.name", "maple")
+    put(mut out, "telemetry.sdk.language", "blood")
+    put(mut out, "telemetry.sdk.version", SDK_VERSION)
+    put(mut out, "maple.sdk.type", "server")
+    // Both spellings: Maple's rollups read the old key, its queries the new one.
+    put(mut out, "deployment.environment", environment)
+    put(mut out, "deployment.environment.name", environment)
+    put(mut out, "vcs.repository.url.full", env("MAPLE_REPOSITORY_URL") ?? "")
+    let revision: str = if commit.len() > 0 {
+        commit.clone()
+    } else if is_commit_sha(config.service_version) {
+        config.service_version.clone()
+    } else {
+        ""
+    }
+    put(mut out, "vcs.ref.head.revision", revision)
+    for a in from_env.attributes {
+        let _ = otel.upsert_attribute(mut out, a.key, a.value.clone(), 256u32, 0u32)
+    }
+    for a in config.attributes {
+        let _ = otel.upsert_attribute(mut out, a.key, a.value.clone(), 256u32, 0u32)
+    }
+    put(mut out, "service.name", config.service_name)
+    put(mut out, "service.version", config.service_version)
+    put(mut out, "service.namespace", config.service_namespace)
+    otel.Resource.new(move out)
+}
+
+priv fn resolve_sampling(config: Config) -> Sampling needs { std.sys.Env } {
+    if config.sample_rate is .Some(rate) { return sampling_at(rate) }
+    let name: str = env("OTEL_TRACES_SAMPLER") ?? ""
+    if std.text.eq_ignore_ascii_case(name, "always_off") || std.text.eq_ignore_ascii_case(name, "parentbased_always_off") {
+        return sampling_at(0.0)
+    }
+    if std.text.eq_ignore_ascii_case(name, "traceidratio") || std.text.eq_ignore_ascii_case(name, "parentbased_traceidratio") {
+        let raw: str = env("OTEL_TRACES_SAMPLER_ARG") ?? "1"
+        return sampling_at(std.num.parse_f64(raw) ?? 1.0)
+    }
+    sampling_at(1.0)
+}
+
+priv fn resolve(config: Config, instance_id: str) -> Settings needs { std.sys.Env } {
+    let own: Option<str> = or_env(config.endpoint, ["MAPLE_ENDPOINT"])
+    let otlp: Option<str> = env("OTEL_EXPORTER_OTLP_ENDPOINT")
+    let uses_otlp: bool = own is .None && otlp is .Some(_)
+    let endpoint: str = without_trailing_slash(own ?? (otlp ?? region_endpoint(config.data_region)))
+    let headers: Vec<(str, str)> = export_headers(config, uses_otlp)
+    let has_key: bool = or_env(config.ingest_key, ["MAPLE_INGEST_KEY"]) is .Some(_)
+    let public: bool = endpoint == US_ENDPOINT || endpoint == EU_ENDPOINT
+    Settings {
+        resource: resolve_resource(config, instance_id),
+        sampling: resolve_sampling(config),
+        min_level: config.min_level,
+        batch_size: std.num.max<u64>(config.batch_size, 1),
+        flush_ns: config.flush_ms.saturating_mul(1_000_000),
+        shutdown_ns: config.shutdown_ms.saturating_mul(1_000_000),
+        // Without a key the public ingest answers 401 to everything, so nothing is sent.
+        exports: has_key || !public,
+        endpoint,
+        headers,
+    }
+}
