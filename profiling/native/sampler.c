@@ -155,7 +155,8 @@ int32_t maple_prof_start(uint32_t hz) {
     pthread_mutex_lock(&lock);
     int rc = running ? EBUSY : 0;
     if (rc == 0 && sigaction(SIGPROF, NULL, &before) != 0) rc = errno;
-    if (rc == 0 && ((before.sa_flags & SA_SIGINFO) || (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN))) rc = EBUSY;
+    /* Only the pointer counts: macOS keeps SA_SIGINFO of the program that started this one. */
+    if (rc == 0 && before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) rc = EBUSY;
     if (rc == 0) {
         memset(&action, 0, sizeof action);
         action.sa_sigaction = on_sigprof;
