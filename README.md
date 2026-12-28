@@ -1,5 +1,7 @@
 # maple-blood
 
+![OpenTelemetry for Blood: a flame graph dripping into a red pool](docs/banner.png)
+
 Traces, logs and CPU profiles for [Blood](https://github.com/anomalyco/blood) programs, sent to [Maple](https://maple.dev) over OTLP/HTTP.
 
 Experimental. It is pinned to Blood 0.0.25, a pre-alpha compiler that changes daily, and Blood's own TLS is unaudited.
